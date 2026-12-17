@@ -36,21 +36,36 @@ namespace {
         private $body;
         private $status;
         private $next;
+        private $headers;
 
-        public function __construct($body, $status = 200, $next = false)
+        public function __construct($body, $status = 200, $next = false, $headers = [])
         {
             $this->body = $body;
             $this->status = $status;
             $this->next = $next;
+            $this->headers = $headers;
         }
 
         public function getBody() { return $this->body; }
         public function isOK() { return $this->status === 200; }
         public function getStatusCode() { return $this->status; }
         public function getHeaders() { return $this; }
-        public function get($name) { return $this; }
-        public function toString() { return $this->next ? '<example>; rel="next"' : ''; }
+        public function get($name)
+        {
+            if ($name === 'Link') {
+                return new Header($this->next ? '<example>; rel="next"' : '');
+            }
+            return array_key_exists($name, $this->headers) ? new Header($this->headers[$name]) : false;
+        }
         public function getContent() { return $this->body; }
+    }
+
+    class Header
+    {
+        private $value;
+        public function __construct($value) { $this->value = $value; }
+        public function getFieldValue() { return $this->value; }
+        public function toString() { return (string) $this->value; }
     }
 
     class Resource
@@ -142,6 +157,8 @@ namespace {
 
     class TestImport extends \Omeka2Importer\Job\Import
     {
+        public $stopAfterFileRequests;
+
         public function __construct($client, $api, $args = [])
         {
             $this->client = $client;
@@ -164,6 +181,12 @@ namespace {
         public function resource($item) { return $this->buildResourceJson($item); }
         public function items() { return $this->importItems(); }
         public function collections() { return $this->importCollections(); }
+        public function shouldStop()
+        {
+            return $this->stopAfterFileRequests !== null
+                && isset($this->client->files->requests)
+                && count($this->client->files->requests) >= $this->stopAfterFileRequests;
+        }
         protected function importRecord($id, $type = 'item') { return false; }
     }
 
@@ -189,9 +212,9 @@ namespace {
         }
     }
 
-    function jsonResponse($data, $next = false)
+    function jsonResponse($data, $next = false, $headers = [])
     {
-        return new Response(json_encode($data), 200, $next);
+        return new Response(json_encode($data), 200, $next, $headers);
     }
 
     function fileFixture($id)
@@ -283,6 +306,31 @@ namespace {
     $invalidMetadata['element_texts'] = [['text' => 'incomplete']];
     expectFailure([1 => jsonResponse([$first]), 2 => jsonResponse([$invalidMetadata])], 'Invalid file metadata');
 
+    foreach ([
+        ['missing owner', function (&$file) { unset($file['item']); }],
+        ['missing owner ID', function (&$file) { $file['item'] = []; }],
+        ['malformed owner ID', function (&$file) { $file['item'] = ['id' => 'not-an-ID']; }],
+        ['contradictory owner ID', function (&$file) { $file['item'] = ['id' => 8]; }],
+    ] as $case) {
+        $invalidOwner = fileFixture(2);
+        $case[1]($invalidOwner);
+        expectFailure([1 => jsonResponse([$invalidOwner])], 'file ownership metadata');
+    }
+
+    expectFailure([
+        1 => jsonResponse([$first], false, ['Omeka-Total-Results' => '2']),
+        2 => jsonResponse([], false, ['Omeka-Total-Results' => '2']),
+    ], 'received 1 of at least 2 files');
+    expectFailure([
+        1 => jsonResponse([$first], false, ['Omeka-Total-Results' => 'unknown']),
+    ], 'Invalid file pagination total');
+    list($import, $files) = runner([
+        1 => jsonResponse([$first], false, ['Omeka-Total-Results' => '1']),
+        2 => jsonResponse([], false, ['Omeka-Total-Results' => '1']),
+    ]);
+    check(count($import->media(['id' => 7])['o:media']) === 1, 'Valid pagination total changed file results');
+    check(count($files->requests) === 2, 'Valid total did not preserve terminal-page behavior');
+
     $filtered = fileFixture(1);
     unset($filtered['element_texts'][0]['html']);
     list($import) = runner([1 => jsonResponse([$filtered]), 2 => jsonResponse([])]);
@@ -298,6 +346,17 @@ namespace {
         check(strpos($e->getMessage(), 'pagination limit') !== false, 'Unexpected pagination limit failure');
     }
     check($client->files->count === 10000, 'Pagination limit was not enforced');
+
+    $client = new \stdClass();
+    $client->files = new EndlessResource();
+    $import = new TestImport($client, new Api(), ['filePageLimit' => 2]);
+    try {
+        $import->media(['id' => 7]);
+        throw new \RuntimeException('Configured pagination limit did not fail');
+    } catch (\RuntimeException $e) {
+        check(strpos($e->getMessage(), 'limit of 2 pages') !== false, 'Configured page request budget was ignored');
+    }
+    check($client->files->count === 2, 'Configured page request budget was exceeded');
 
     list($import) = runner(filePages(1, 50));
     $item = ['id' => 7, 'public' => false, 'element_texts' => []];
@@ -316,6 +375,19 @@ namespace {
         check(strpos($e->getMessage(), 'HTTP 500') !== false, 'Unexpected item import failure');
     }
     check($api->batches === [], 'Incomplete item was created after file page failure');
+
+    $client = new \stdClass();
+    $client->items = new Resource([1 => jsonResponse([$item])]);
+    $client->files = new Resource([
+        1 => jsonResponse([fileFixture(1)]),
+        2 => jsonResponse([]),
+    ]);
+    $api = new Api();
+    $import = new TestImport($client, $api);
+    $import->stopAfterFileRequests = 1;
+    $import->items();
+    check(count($client->files->requests) === 1, 'Cancelled file pagination continued requesting pages');
+    check($api->batches === [] && $api->creates === [] && $api->updates === [], 'Cancelled incomplete item was written');
 
     $client = new \stdClass();
     $client->items = new Resource([
