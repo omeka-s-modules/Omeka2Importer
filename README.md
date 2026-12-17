@@ -8,6 +8,19 @@ See the [Omeka S user manual](http://omeka.org/s/docs/user-manual/modules/omekaC
 
 See general end user documentation for [Installing a module](http://omeka.org/s/docs/user-manual/modules/#installing-modules)
 
+## Attached file pagination
+
+The importer requests successive pages of an item's Classic files until the API
+returns an empty page. This avoids silently omitting files when the source
+limits the number returned per page. A failed or malformed response, duplicate
+file ID, or more than 10,000 nonempty pages fails the job instead of importing
+an incomplete item. Previously imported items are not rolled back; do not
+assume rerunning an import will recover missing media. Changes to source records
+during pagination can still affect the results.
+
+The standalone mocked regression tests can be run with
+`php tests/pagination.php`. They do not replace a live Omeka S integration test.
+
 # Copyright
 Omeka Classic Importer is Copyright © 2015-present Corporation for Digital Scholarship, Vienna, Virginia, USA http://digitalscholar.org
 

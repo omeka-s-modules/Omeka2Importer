@@ -373,22 +373,67 @@ class Import extends AbstractJob
 
     protected function buildMediaJson($importData)
     {
-        //another query to get the filesData from the importData
         $itemId = $importData['id'];
-        $response = $this->client->files->get(['item' => $itemId]);
-        $filesData = json_decode($response->getBody(), true);
         $mediaJson = ['o:media' => []];
-        foreach ($filesData as $fileData) {
-            $fileJson = [
-                'o:ingester' => 'url',
-                'o:source' => $fileData['original_filename'],
-                'ingest_url' => $fileData['file_urls']['original'],
-            ];
-            $fileJson = array_merge($fileJson, $this->buildPropertyJson($fileData));
-            $mediaJson['o:media'][] = $fileJson;
+        $seenIds = [];
+        $params = ['item' => $itemId];
+        if ($perPage = $this->getArg('perPage', false)) {
+            $params['per_page'] = $perPage;
         }
 
-        return $mediaJson;
+        // A server may enforce a smaller page size or omit pagination headers.
+        // Only an empty page proves that all files have been retrieved.
+        for ($page = 1; $page <= 10000; ++$page) {
+            $params['page'] = $page;
+            try {
+                $response = $this->client->files->get(null, $params);
+            } catch (\Exception $e) {
+                throw new \RuntimeException("Could not retrieve files for item $itemId, page $page.", 0, $e);
+            }
+            if (!$response->isOK()) {
+                throw new \RuntimeException("Could not retrieve files for item $itemId, page $page: HTTP " . $response->getStatusCode() . '.');
+            }
+            $body = $response->getBody();
+            $filesData = json_decode($body, true);
+            if (json_last_error() !== JSON_ERROR_NONE || !is_array($filesData) || substr(ltrim($body), 0, 1) !== '[') {
+                throw new \RuntimeException("Invalid files response for item $itemId, page $page.");
+            }
+            if (!$filesData) {
+                return $mediaJson;
+            }
+
+            foreach ($filesData as $fileData) {
+                if (!is_array($fileData) || !isset($fileData['id'])
+                    || !((is_int($fileData['id']) && $fileData['id'] > 0) || (is_string($fileData['id']) && ctype_digit($fileData['id'])))
+                    || !isset($fileData['item'], $fileData['original_filename'], $fileData['file_urls']['original'], $fileData['element_texts'])
+                    || !is_string($fileData['original_filename']) || !is_string($fileData['file_urls']['original'])
+                    || !is_array($fileData['element_texts'])
+                ) {
+                    throw new \RuntimeException("Invalid file record for item $itemId, page $page.");
+                }
+                $fileId = ltrim((string) $fileData['id'], '0');
+                if ($fileId === '' || isset($seenIds[$fileId])) {
+                    throw new \RuntimeException("Invalid or duplicate file ID for item $itemId, page $page.");
+                }
+                foreach ($fileData['element_texts'] as $elementText) {
+                    if (!is_array($elementText) || !isset($elementText['text'], $elementText['element']['id'], $elementText['element_set']['id'])
+                        || !is_string($elementText['text'])
+                    ) {
+                        throw new \RuntimeException("Invalid file metadata for item $itemId, page $page.");
+                    }
+                }
+                $seenIds[$fileId] = true;
+                $fileJson = [
+                    'o:ingester' => 'url',
+                    'o:source' => $fileData['original_filename'],
+                    'ingest_url' => $fileData['file_urls']['original'],
+                ];
+                $fileJson = array_merge($fileJson, $this->buildPropertyJson($fileData));
+                $mediaJson['o:media'][] = $fileJson;
+            }
+        }
+
+        throw new \RuntimeException("File pagination limit exceeded for item $itemId.");
     }
 
     protected function buildPropertyJson($importData)

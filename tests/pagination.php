@@ -1,0 +1,339 @@
+<?php
+
+namespace Omeka\Job {
+    abstract class AbstractJob
+    {
+        protected $job;
+        protected $serviceLocator;
+
+        public function getArg($name, $default = null)
+        {
+            $args = $this->job->getArgs();
+            return array_key_exists($name, $args) ? $args[$name] : $default;
+        }
+
+        public function getServiceLocator()
+        {
+            return $this->serviceLocator;
+        }
+
+        public function shouldStop()
+        {
+            return false;
+        }
+    }
+}
+
+namespace {
+    require __DIR__ . '/../src/Job/Import.php';
+
+    set_error_handler(function ($severity, $message, $file, $line) {
+        throw new \ErrorException($message, 0, $severity, $file, $line);
+    });
+
+    class Response
+    {
+        private $body;
+        private $status;
+        private $next;
+
+        public function __construct($body, $status = 200, $next = false)
+        {
+            $this->body = $body;
+            $this->status = $status;
+            $this->next = $next;
+        }
+
+        public function getBody() { return $this->body; }
+        public function isOK() { return $this->status === 200; }
+        public function getStatusCode() { return $this->status; }
+        public function getHeaders() { return $this; }
+        public function get($name) { return $this; }
+        public function toString() { return $this->next ? '<example>; rel="next"' : ''; }
+        public function getContent() { return $this->body; }
+    }
+
+    class Resource
+    {
+        public $requests = [];
+        private $pages;
+
+        public function __construct($pages) { $this->pages = $pages; }
+
+        public function get($id, array $params)
+        {
+            $this->requests[] = $params;
+            $page = $params['page'];
+            if (!array_key_exists($page, $this->pages)) {
+                throw new \RuntimeException("Unexpected page $page");
+            }
+            $response = $this->pages[$page];
+            if ($response instanceof \Exception) {
+                throw $response;
+            }
+            return $response;
+        }
+    }
+
+    class Api
+    {
+        public $creates = [];
+        public $updates = [];
+        public $batches = [];
+
+        public function create($resource, $data)
+        {
+            $this->creates[] = [$resource, $data];
+            return new Response(new Reference(count($this->creates)));
+        }
+
+        public function update($resource, $id, $data)
+        {
+            $this->updates[] = [$resource, $id, $data];
+            return new Response(null);
+        }
+
+        public function batchCreate($resource, $data, $query = [], $options = [])
+        {
+            $this->batches[] = [$resource, $data];
+            return new Response([]);
+        }
+    }
+
+    class EndlessResource
+    {
+        public $count = 0;
+
+        public function get($id, array $params)
+        {
+            ++$this->count;
+            return jsonResponse([fileFixture($params['page'])]);
+        }
+    }
+
+    class Reference
+    {
+        private $id;
+        public function __construct($id) { $this->id = $id; }
+        public function id() { return $this->id; }
+    }
+
+    class Job
+    {
+        private $args;
+        public function __construct($args) { $this->args = $args; }
+        public function getArgs() { return $this->args; }
+        public function getId() { return 1; }
+    }
+
+    class Locator
+    {
+        public function get($name)
+        {
+            return $name === 'Config' ? [] : new \stdClass();
+        }
+    }
+
+    class Logger
+    {
+        public function info($message) {}
+        public function err($message) { throw new \RuntimeException($message); }
+    }
+
+    class TestImport extends \Omeka2Importer\Job\Import
+    {
+        public function __construct($client, $api, $args = [])
+        {
+            $this->client = $client;
+            $this->api = $api;
+            $this->job = new Job($args);
+            $this->serviceLocator = new Locator();
+            $this->logger = new Logger();
+            $this->elementMap = [5 => [17]];
+            $this->htmlElementMap = [];
+            $this->typeMap = [];
+            $this->templateMap = [];
+            $this->collectionItemSetMap = [];
+            $this->tagPropertyId = 19;
+            $this->importRecordId = 1;
+            $this->addedCount = 0;
+            $this->updatedCount = 0;
+        }
+
+        public function media($item) { return $this->buildMediaJson($item); }
+        public function resource($item) { return $this->buildResourceJson($item); }
+        public function items() { return $this->importItems(); }
+        public function collections() { return $this->importCollections(); }
+        protected function importRecord($id, $type = 'item') { return false; }
+    }
+
+    class PagingImport extends TestImport
+    {
+        public $createdItems = [];
+
+        protected function buildResourceJson($data, $options = [])
+        {
+            return ['remote_id' => $data['id'], 'o:is_public' => $data['public']];
+        }
+
+        protected function createItems($items)
+        {
+            $this->createdItems[] = $items;
+        }
+    }
+
+    function check($condition, $message)
+    {
+        if (!$condition) {
+            throw new \RuntimeException($message);
+        }
+    }
+
+    function jsonResponse($data, $next = false)
+    {
+        return new Response(json_encode($data), 200, $next);
+    }
+
+    function fileFixture($id)
+    {
+        return [
+            'id' => $id,
+            'item' => ['id' => 7],
+            'original_filename' => "file-$id.txt",
+            'file_urls' => ['original' => "https://example.test/file-$id.txt"],
+            'element_texts' => [[
+                'html' => false,
+                'text' => "<b>Metadata $id</b>",
+                'element' => ['id' => 5],
+                'element_set' => ['id' => 1],
+            ]],
+            'tags' => [['name' => "tag-$id"]],
+        ];
+    }
+
+    function filePages($count, $pageSize)
+    {
+        $files = [];
+        for ($i = 1; $i <= $count; ++$i) {
+            $files[] = fileFixture($i);
+        }
+        $pages = [];
+        foreach (array_chunk($files, $pageSize) as $chunk) {
+            $pages[] = jsonResponse($chunk);
+        }
+        $pages[] = jsonResponse([]);
+        return array_combine(range(1, count($pages)), $pages);
+    }
+
+    function runner($pages, $args = [])
+    {
+        $client = new \stdClass();
+        $client->files = new Resource($pages);
+        return [new TestImport($client, new Api(), $args), $client->files];
+    }
+
+    function expectFailure($pages, $text)
+    {
+        list($import, $files) = runner($pages);
+        try {
+            $import->media(['id' => 7]);
+        } catch (\RuntimeException $e) {
+            check(strpos($e->getMessage(), $text) !== false, "Unexpected failure: " . $e->getMessage());
+            check(count($files->requests) <= count($pages), 'Failure did not stop pagination');
+            return;
+        }
+        throw new \RuntimeException("Expected failure containing $text");
+    }
+
+    foreach ([0, 1, 49, 50, 51, 82, 121] as $count) {
+        list($import, $files) = runner(filePages($count, 50), ['perPage' => 50]);
+        $media = $import->media(['id' => 7])['o:media'];
+        check(count($media) === $count, "Incorrect media count for $count files");
+        check(count($files->requests) === (int) ceil($count / 50) + 1, "Missing terminal page for $count files");
+        foreach ($files->requests as $index => $params) {
+            check($params === ['item' => 7, 'per_page' => 50, 'page' => $index + 1], 'Incorrect file query');
+        }
+        foreach ($media as $index => $file) {
+            $id = $index + 1;
+            check($file === [
+                'o:ingester' => 'url',
+                'o:source' => "file-$id.txt",
+                'ingest_url' => "https://example.test/file-$id.txt",
+                0 => [['@value' => "Metadata $id", 'property_id' => 17, 'type' => 'literal']],
+                1 => [['@value' => "tag-$id", 'property_id' => 19, 'type' => 'literal']],
+            ], "Incorrect ordering or metadata for file $id");
+        }
+    }
+
+    list($import, $files) = runner(filePages(51, 7), ['perPage' => 50]);
+    check(count($import->media(['id' => 7])['o:media']) === 51, 'Server-enforced page size was not handled');
+    check(count($files->requests) === 9, 'Server-enforced page size stopped early');
+
+    $first = fileFixture(1);
+    expectFailure([1 => jsonResponse([$first]), 2 => jsonResponse([$first])], 'duplicate file ID');
+    expectFailure([1 => jsonResponse([$first, $first])], 'duplicate file ID');
+    $duplicate = fileFixture('01');
+    expectFailure([1 => jsonResponse([$first]), 2 => jsonResponse([$duplicate])], 'duplicate file ID');
+    expectFailure([1 => jsonResponse([$first]), 2 => new Response('failure', 503)], 'HTTP 503');
+    expectFailure([1 => jsonResponse([$first]), 2 => new \RuntimeException('network failure')], 'page 2');
+    foreach (['', '{', '{}', 'null', '[null]', '[{"id":2}]'] as $body) {
+        expectFailure([1 => jsonResponse([$first]), 2 => new Response($body)], 'Invalid');
+    }
+    $invalidMetadata = fileFixture(2);
+    $invalidMetadata['element_texts'] = [['text' => 'incomplete']];
+    expectFailure([1 => jsonResponse([$first]), 2 => jsonResponse([$invalidMetadata])], 'Invalid file metadata');
+
+    $filtered = fileFixture(1);
+    unset($filtered['element_texts'][0]['html']);
+    list($import) = runner([1 => jsonResponse([$filtered]), 2 => jsonResponse([])]);
+    check(count($import->media(['id' => 7])['o:media']) === 1, 'Filtered Classic metadata was rejected');
+
+    $client = new \stdClass();
+    $client->files = new EndlessResource();
+    $import = new TestImport($client, new Api());
+    try {
+        $import->media(['id' => 7]);
+        throw new \RuntimeException('Endless pagination did not fail');
+    } catch (\RuntimeException $e) {
+        check(strpos($e->getMessage(), 'pagination limit') !== false, 'Unexpected pagination limit failure');
+    }
+    check($client->files->count === 10000, 'Pagination limit was not enforced');
+
+    list($import) = runner(filePages(1, 50));
+    $item = ['id' => 7, 'public' => false, 'element_texts' => []];
+    $itemJson = $import->resource($item);
+    check($itemJson['o:is_public'] === false && count($itemJson['o:media']) === 1, 'Item visibility or media changed');
+
+    $client = new \stdClass();
+    $client->items = new Resource([1 => jsonResponse([$item])]);
+    $client->files = new Resource([1 => jsonResponse([$first]), 2 => new Response('failure', 500)]);
+    $api = new Api();
+    $import = new TestImport($client, $api);
+    try {
+        $import->items();
+        throw new \RuntimeException('Failed file page did not abort item import');
+    } catch (\RuntimeException $e) {
+        check(strpos($e->getMessage(), 'HTTP 500') !== false, 'Unexpected item import failure');
+    }
+    check($api->batches === [], 'Incomplete item was created after file page failure');
+
+    $client = new \stdClass();
+    $client->items = new Resource([
+        1 => jsonResponse([['id' => 1, 'public' => true]], true),
+        2 => jsonResponse([['id' => 2, 'public' => false]]),
+    ]);
+    $client->collections = new Resource([
+        1 => jsonResponse([['id' => 3, 'public' => true]], true),
+        2 => jsonResponse([['id' => 4, 'public' => false]]),
+    ]);
+    $api = new Api();
+    $import = new PagingImport($client, $api, ['perPage' => 1]);
+    $import->collections();
+    $import->items();
+    check($client->items->requests === [['per_page' => 1, 'page' => 1], ['per_page' => 1, 'page' => 2]], 'Item pagination changed');
+    check($client->collections->requests === [['per_page' => 1, 'page' => 1], ['per_page' => 1, 'page' => 2]], 'Collection pagination changed');
+    check(array_keys($import->createdItems[0]) === [1] && array_keys($import->createdItems[1]) === [2], 'Item pages were not imported in order');
+    check(count($api->creates) === 4 && $api->creates[0][1]['remote_id'] === 3 && $api->creates[2][1]['remote_id'] === 4, 'Collection pages were not imported in order');
+
+    echo "Pagination regression tests passed.\n";
+}
