@@ -6,6 +6,8 @@ use Omeka\Job\AbstractJob;
 
 class Import extends AbstractJob
 {
+    protected const DEFAULT_FILE_PAGE_LIMIT = 10000;
+
     protected $client;
 
     protected $endpoint;
@@ -129,9 +131,12 @@ class Import extends AbstractJob
 
                 $update = (bool) $this->getArg('update');
                 if ($update && $collectionImportRecord) {
+                    $itemSetJson = $this->buildResourceJson($collectionData, $options);
+                    if ($itemSetJson === null || $this->shouldStop()) {
+                        return;
+                    }
                     $collectionImportRecordJson = ['o:job' => ['o:id' => $this->job->getId()],
                                                        ];
-                    $itemSetJson = $this->buildResourceJson($collectionData, $options);
 
                     $updateImportRecordResponse = $this->api->update(
                                                     'omekaimport_records',
@@ -145,6 +150,9 @@ class Import extends AbstractJob
                     }
                 } else {
                     $itemSetJson = $this->buildResourceJson($collectionData, $options);
+                    if ($itemSetJson === null || $this->shouldStop()) {
+                        return;
+                    }
                     $response = $this->api->create('item_sets', $itemSetJson);
                     $itemSetReference = $response->getContent();
                     $itemSetId = $itemSetReference->id();
@@ -198,8 +206,14 @@ class Import extends AbstractJob
             $toCreate = [];
             $toUpdate = [];
             foreach ($itemsData as $itemData) {
+                if ($this->shouldStop()) {
+                    return;
+                }
                 $itemJson = [];
                 $itemJson = $this->buildResourceJson($itemData, $options);
+                if ($itemJson === null || $this->shouldStop()) {
+                    return;
+                }
 
                 //confusingly named, importRecord is the record of importing the item
                 $importRecord = $this->importRecord($itemData['id']);
@@ -338,6 +352,9 @@ class Import extends AbstractJob
         $resourceJson['o:resource_template'] = ['o:id' => $resourceTemplateId];
         $resourceJson = array_merge($resourceJson, $this->buildPropertyJson($importData));
         $mediaJson = $this->buildMediaJson($importData);
+        if ($mediaJson === null) {
+            return null;
+        }
         $mediaJson = $this->buildHtmlMediaJson($importData, $mediaJson);
         $resourceJson = array_merge($resourceJson, $mediaJson);
 
@@ -373,22 +390,131 @@ class Import extends AbstractJob
 
     protected function buildMediaJson($importData)
     {
-        //another query to get the filesData from the importData
         $itemId = $importData['id'];
-        $response = $this->client->files->get(['item' => $itemId]);
-        $filesData = json_decode($response->getBody(), true);
         $mediaJson = ['o:media' => []];
-        foreach ($filesData as $fileData) {
-            $fileJson = [
-                'o:ingester' => 'url',
-                'o:source' => $fileData['original_filename'],
-                'ingest_url' => $fileData['file_urls']['original'],
-            ];
-            $fileJson = array_merge($fileJson, $this->buildPropertyJson($fileData));
-            $mediaJson['o:media'][] = $fileJson;
+        $seenIds = [];
+        $params = ['item' => $itemId];
+        if ($perPage = $this->getArg('perPage', false)) {
+            $params['per_page'] = $perPage;
+        }
+        $pageLimit = $this->getArg('filePageLimit', self::DEFAULT_FILE_PAGE_LIMIT);
+        if (is_string($pageLimit) && ctype_digit($pageLimit)) {
+            $pageLimit = filter_var($pageLimit, FILTER_VALIDATE_INT);
+        }
+        if (!is_int($pageLimit) || $pageLimit < 1) {
+            throw new \RuntimeException("Invalid file pagination limit for item $itemId.");
+        }
+        $requestedItemId = $this->normalizeClassicId($itemId);
+        if ($requestedItemId === null) {
+            throw new \RuntimeException("Invalid item ID $itemId for file pagination.");
         }
 
-        return $mediaJson;
+        // A server may enforce a smaller page size or omit pagination headers.
+        // Only an empty page proves that all files have been retrieved.
+        $advertisedTotal = null;
+        for ($page = 1; $page <= $pageLimit; ++$page) {
+            if ($this->shouldStop()) {
+                return null;
+            }
+            $params['page'] = $page;
+            try {
+                $response = $this->client->files->get(null, $params);
+            } catch (\Exception $e) {
+                if ($this->shouldStop()) {
+                    return null;
+                }
+                throw new \RuntimeException("Could not retrieve files for item $itemId, page $page.", 0, $e);
+            }
+            if ($this->shouldStop()) {
+                return null;
+            }
+            if (!$response->isOK()) {
+                throw new \RuntimeException("Could not retrieve files for item $itemId, page $page: HTTP " . $response->getStatusCode() . '.');
+            }
+            $totalHeader = $response->getHeaders()->get('Omeka-Total-Results');
+            if ($totalHeader !== false && $totalHeader !== null) {
+                $totalValue = $totalHeader->getFieldValue();
+                if (is_string($totalValue)) {
+                    $totalValue = trim($totalValue);
+                }
+                if (!(is_int($totalValue) && $totalValue >= 0)
+                    && !(is_string($totalValue) && ctype_digit($totalValue)
+                        && filter_var($totalValue, FILTER_VALIDATE_INT) !== false)
+                ) {
+                    throw new \RuntimeException("Invalid file pagination total for item $itemId, page $page.");
+                }
+                $advertisedTotal = max($advertisedTotal ?? 0, (int) $totalValue);
+            }
+            $body = $response->getBody();
+            $filesData = json_decode($body, true);
+            if (json_last_error() !== JSON_ERROR_NONE || !is_array($filesData) || substr(ltrim($body), 0, 1) !== '[') {
+                throw new \RuntimeException("Invalid files response for item $itemId, page $page.");
+            }
+            if (!$filesData) {
+                $retrievedTotal = count($mediaJson['o:media']);
+                if ($advertisedTotal !== null && $retrievedTotal < $advertisedTotal) {
+                    throw new \RuntimeException(
+                        "Incomplete files response for item $itemId: received $retrievedTotal of at least $advertisedTotal files."
+                    );
+                }
+                return $mediaJson;
+            }
+
+            foreach ($filesData as $fileData) {
+                if ($this->shouldStop()) {
+                    return null;
+                }
+                if (!is_array($fileData) || !isset($fileData['id'])
+                    || !isset($fileData['original_filename'], $fileData['file_urls']['original'], $fileData['element_texts'])
+                    || !is_string($fileData['original_filename']) || !is_string($fileData['file_urls']['original'])
+                    || !is_array($fileData['element_texts'])
+                ) {
+                    throw new \RuntimeException("Invalid file record for item $itemId, page $page.");
+                }
+                $fileId = $this->normalizeClassicId($fileData['id']);
+                if ($fileId === null) {
+                    throw new \RuntimeException("Invalid file record for item $itemId, page $page.");
+                }
+                if (isset($seenIds[$fileId])) {
+                    throw new \RuntimeException("Invalid or duplicate file ID for item $itemId, page $page.");
+                }
+                $ownerId = isset($fileData['item']) && is_array($fileData['item']) && array_key_exists('id', $fileData['item'])
+                    ? $this->normalizeClassicId($fileData['item']['id'])
+                    : null;
+                if ($ownerId === null || $ownerId !== $requestedItemId) {
+                    throw new \RuntimeException("Invalid file ownership metadata for item $itemId, page $page.");
+                }
+                foreach ($fileData['element_texts'] as $elementText) {
+                    if (!is_array($elementText) || !isset($elementText['text'], $elementText['element']['id'], $elementText['element_set']['id'])
+                        || !is_string($elementText['text'])
+                    ) {
+                        throw new \RuntimeException("Invalid file metadata for item $itemId, page $page.");
+                    }
+                }
+                $seenIds[$fileId] = true;
+                $fileJson = [
+                    'o:ingester' => 'url',
+                    'o:source' => $fileData['original_filename'],
+                    'ingest_url' => $fileData['file_urls']['original'],
+                ];
+                $fileJson = array_merge($fileJson, $this->buildPropertyJson($fileData));
+                $mediaJson['o:media'][] = $fileJson;
+            }
+        }
+
+        throw new \RuntimeException("File pagination limit of $pageLimit pages exceeded for item $itemId.");
+    }
+
+    protected function normalizeClassicId($id)
+    {
+        if (is_int($id) && $id > 0) {
+            return (string) $id;
+        }
+        if (is_string($id) && ctype_digit($id)) {
+            $normalizedId = ltrim($id, '0');
+            return $normalizedId === '' ? null : $normalizedId;
+        }
+        return null;
     }
 
     protected function buildPropertyJson($importData)
