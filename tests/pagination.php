@@ -133,6 +133,11 @@ namespace {
         public function id() { return $this->id; }
     }
 
+    class CollectionImportRecord extends Reference
+    {
+        public function itemSet() { return new Reference(42); }
+    }
+
     class Job
     {
         private $args;
@@ -158,6 +163,7 @@ namespace {
     class TestImport extends \Omeka2Importer\Job\Import
     {
         public $stopAfterFileRequests;
+        public $existingCollection;
 
         public function __construct($client, $api, $args = [])
         {
@@ -181,13 +187,17 @@ namespace {
         public function resource($item) { return $this->buildResourceJson($item); }
         public function items() { return $this->importItems(); }
         public function collections() { return $this->importCollections(); }
+        public function setHtmlElementMap($map) { $this->htmlElementMap = $map; }
         public function shouldStop()
         {
             return $this->stopAfterFileRequests !== null
                 && isset($this->client->files->requests)
                 && count($this->client->files->requests) >= $this->stopAfterFileRequests;
         }
-        protected function importRecord($id, $type = 'item') { return false; }
+        protected function importRecord($id, $type = 'item')
+        {
+            return $type === 'collection' && $this->existingCollection ? $this->existingCollection : false;
+        }
     }
 
     class PagingImport extends TestImport
@@ -331,6 +341,41 @@ namespace {
     check(count($import->media(['id' => 7])['o:media']) === 1, 'Valid pagination total changed file results');
     check(count($files->requests) === 2, 'Valid total did not preserve terminal-page behavior');
 
+    expectFailure([
+        1 => jsonResponse([$first], false, ['Omeka-Total-Results' => '3']),
+        2 => jsonResponse([fileFixture(2)], false, ['Omeka-Total-Results' => '1']),
+        3 => jsonResponse([]),
+    ], 'received 2 of at least 3 files');
+    expectFailure([
+        1 => jsonResponse([$first], false, ['Omeka-Total-Results' => '1']),
+        2 => jsonResponse([fileFixture(2)], false, ['Omeka-Total-Results' => '3']),
+        3 => jsonResponse([], false, ['Omeka-Total-Results' => '0']),
+    ], 'received 2 of at least 3 files');
+    list($import) = runner([
+        1 => jsonResponse([$first], false, ['Omeka-Total-Results' => '0']),
+        2 => jsonResponse([fileFixture(2)], false, ['Omeka-Total-Results' => '1']),
+        3 => jsonResponse([], false, ['Omeka-Total-Results' => '2']),
+    ]);
+    check(count($import->media(['id' => 7])['o:media']) === 2, 'Low totals discarded retrieved files');
+
+    $identicalA = fileFixture(1);
+    $identicalB = $identicalA;
+    $identicalA['authentication'] = $identicalB['authentication'] = md5('identical file contents');
+    $identicalB['id'] = 2;
+    $client = new \stdClass();
+    $client->items = new Resource([1 => jsonResponse([['id' => 7, 'public' => true, 'element_texts' => []]])]);
+    $client->files = new Resource([1 => jsonResponse([$identicalA]), 2 => jsonResponse([$identicalB]), 3 => jsonResponse([])]);
+    $api = new Api();
+    $import = new TestImport($client, $api);
+    $import->items();
+    $identicalMedia = $api->batches[0][1][7]['o:media'];
+    check(count($identicalMedia) === 2 && $identicalMedia[0] === $identicalMedia[1], 'Distinct file IDs with identical filename and contents were deduplicated');
+
+    $stringOwner = fileFixture(1);
+    $stringOwner['item'] = ['id' => '007', 'url' => 'https://example.test/api/items/7', 'resource' => 'items'];
+    list($import) = runner([1 => jsonResponse([$stringOwner]), 2 => jsonResponse([])]);
+    check(count($import->media(['id' => 7])['o:media']) === 1, 'Valid Classic ownership representation was rejected');
+
     $filtered = fileFixture(1);
     unset($filtered['element_texts'][0]['html']);
     list($import) = runner([1 => jsonResponse([$filtered]), 2 => jsonResponse([])]);
@@ -357,6 +402,19 @@ namespace {
         check(strpos($e->getMessage(), 'limit of 2 pages') !== false, 'Configured page request budget was ignored');
     }
     check($client->files->count === 2, 'Configured page request budget was exceeded');
+
+    list($import, $files) = runner([1 => jsonResponse([])], ['filePageLimit' => 1]);
+    check($import->media(['id' => 7])['o:media'] === [] && count($files->requests) === 1, 'Empty last permitted request should succeed');
+    list($import, $files) = runner(filePages(1, 50), ['filePageLimit' => 2]);
+    check(count($import->media(['id' => 7])['o:media']) === 1 && count($files->requests) === 2, 'Terminal request at budget boundary should succeed');
+    list($import, $files) = runner([1 => jsonResponse([$first]), 2 => jsonResponse([])], ['filePageLimit' => 1]);
+    try {
+        $import->media(['id' => 7]);
+        throw new \RuntimeException('Nonempty last permitted request should fail');
+    } catch (\RuntimeException $e) {
+        check(strpos($e->getMessage(), 'pagination limit') !== false, 'Unexpected boundary failure');
+    }
+    check(count($files->requests) === 1, 'Terminal request exceeded the request budget');
 
     list($import) = runner(filePages(1, 50));
     $item = ['id' => 7, 'public' => false, 'element_texts' => []];
@@ -406,6 +464,73 @@ namespace {
     check($client->collections->requests === [['per_page' => 1, 'page' => 1], ['per_page' => 1, 'page' => 2]], 'Collection pagination changed');
     check(array_keys($import->createdItems[0]) === [1] && array_keys($import->createdItems[1]) === [2], 'Item pages were not imported in order');
     check(count($api->creates) === 4 && $api->creates[0][1]['remote_id'] === 3 && $api->creates[2][1]['remote_id'] === 4, 'Collection pages were not imported in order');
+
+    $collection = [
+        'id' => 7,
+        'public' => false,
+        'element_texts' => [[
+            'html' => false,
+            'text' => '<b>Collection title</b>',
+            'element' => ['id' => 5, 'name' => 'Title'],
+            'element_set' => ['id' => 1],
+        ]],
+        'tags' => [['name' => 'collection tag']],
+    ];
+    foreach ([false, true] as $update) {
+        $client = new \stdClass();
+        $client->collections = new Resource([1 => jsonResponse([$collection])]);
+        $client->files = new Resource([1 => jsonResponse([])]);
+        $api = new Api();
+        $import = new TestImport($client, $api, ['update' => $update]);
+        if ($update) {
+            $import->existingCollection = new CollectionImportRecord(9);
+        }
+        $import->collections();
+        $expected = [
+            'remote_id' => 7,
+            'o:item_set' => [],
+            'o:is_public' => false,
+            'o:resource_class' => ['o:id' => null],
+            'o:resource_template' => ['o:id' => null],
+            0 => [['@value' => 'Collection title', 'property_id' => 17, 'type' => 'literal']],
+            1 => [['@value' => 'collection tag', 'property_id' => 19, 'type' => 'literal']],
+            'o:media' => [],
+        ];
+        if ($update) {
+            check(count($api->updates) === 2 && $api->updates[1] === ['item_sets', 42, $expected], 'Collection update or metadata changed');
+        } else {
+            check(count($api->creates) === 2 && $api->creates[0] === ['item_sets', $expected], 'Collection creation or metadata changed');
+        }
+        check($client->files->requests === [['item' => 7, 'page' => 1]], 'Existing collection file lookup changed');
+    }
+
+    $client = new \stdClass();
+    $client->collections = new Resource([1 => jsonResponse([$collection])]);
+    $client->files = new Resource([1 => jsonResponse([$first]), 2 => new Response('failure', 500)]);
+    $api = new Api();
+    $import = new TestImport($client, $api);
+    try {
+        $import->collections();
+        throw new \RuntimeException('Failed collection file page did not abort');
+    } catch (\RuntimeException $e) {
+        check(strpos($e->getMessage(), 'HTTP 500') !== false, 'Unexpected collection file failure');
+    }
+    check($api->creates === [] && $api->updates === [], 'Collection was written after its file lookup failed');
+
+    $item = $collection;
+    $item['element_texts'][] = [
+        'html' => true,
+        'text' => '<p>Rich text</p>',
+        'element' => ['id' => 6, 'name' => 'Description'],
+        'element_set' => ['id' => 1],
+    ];
+    list($import) = runner([1 => jsonResponse([$first]), 2 => jsonResponse([])]);
+    $import->setHtmlElementMap([6 => true]);
+    $converted = $import->resource($item);
+    check($converted[0] === [['@value' => 'Collection title', 'property_id' => 17, 'type' => 'literal']]
+        && $converted[1] === [['@value' => 'collection tag', 'property_id' => 19, 'type' => 'literal']]
+        && $converted['o:media'][1] === ['o:ingester' => 'html', 'o:source' => 'Description', 'data' => ['html' => '<p>Rich text</p>']],
+        'Item property, tag, or HTML metadata conversion changed');
 
     echo "Pagination regression tests passed.\n";
 }
